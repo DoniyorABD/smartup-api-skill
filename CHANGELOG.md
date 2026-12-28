@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ## [Unreleased]
 
+- Started Phase 3B with `python -m smartup.phase3b`. The offline rehearsal tests separate mock administrator and issuer signatures, quota limits and one shared request reservation. Live verification remains suspended.
+
 - Phase 3A adds `python -m smartup.offline_verification` for deterministic, one-page mock checks of all documented reads. JSON reports distinguish contract validation, pagination and organization scope. Live execution remains disabled.
 - Added signed offline grants, shared revocation and incident tracking, encrypted evidence storage and independent review. Run `python -m smartup.readiness` for a disposable rehearsal. A passing result preserves the Phase 3B suspension.
 - Restricted the legacy verifier to mock transport and protected live incident markers against mock replacement and clearance.

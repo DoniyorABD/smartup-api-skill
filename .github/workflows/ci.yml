@@ -51,6 +51,9 @@ jobs:
       - name: Rehearse offline authorization, evidence review and revocation
         run: uv run python -m smartup.readiness
 
+      - name: Rehearse the Phase 3B smoke probe offline with live access suspended
+        run: uv run python -m smartup.phase3b
+
       - name: Validate documentation & SKILL.md
         run: uv run python tools/check_docs.py
 

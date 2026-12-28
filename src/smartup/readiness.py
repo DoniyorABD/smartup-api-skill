@@ -18,10 +18,9 @@ from smartup.security import SecurityError
 from smartup.verification_store import OPEN_INCIDENT, VerificationStore
 
 
-def assess(deployment: OfflineDeployment, run_id: str) -> dict[str, Any]:
-    """Compute a public verdict from verified private records without exposing their contents."""
-    result: dict[str, Any] = {
-        "phase3a": "blocked",
+def live_hold() -> dict[str, Any]:
+    """Every offline rehearsal preserves the same unconditional live hold."""
+    return {
         "phase3b_ready": False,
         "activation_eligible": False,
         "evidence_classification": "mock_observation",
@@ -32,6 +31,11 @@ def assess(deployment: OfflineDeployment, run_id: str) -> dict[str, Any]:
             "live_transport_disabled",
         ],
     }
+
+
+def assess(deployment: OfflineDeployment, run_id: str) -> dict[str, Any]:
+    """Compute a public verdict from verified private records without exposing their contents."""
+    result = {"phase3a": "blocked", **live_hold()}
     try:
         report = deployment.verify_review(run_id)
     except SecurityError:
