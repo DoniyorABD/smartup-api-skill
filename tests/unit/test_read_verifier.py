@@ -8,6 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -494,7 +495,7 @@ def test_persistent_org_mismatch_suspension_subsequent_process_and_clearance_f21
         isolation_confirmed=True,
         now=now,
     )
-    cleared = clear_org_scope_suspension(
+    clearance = dict(
         operator_id="admin-1",
         review_note="Verified single-branch synthetic test account isolation",
         isolation_confirmed=True,
@@ -506,7 +507,37 @@ def test_persistent_org_mismatch_suspension_subsequent_process_and_clearance_f21
         incident_state_path=incident_file,
         now=now,
     )
+    shared = Mock()
+    shared.clear_incident.side_effect = OrgScopeSuspensionError("shared refusal")
+    with pytest.raises(OrgScopeSuspensionError, match="shared refusal"):
+        clear_org_scope_suspension(**clearance, shared_incident_store=shared)
+    assert incident_file.read_text(encoding="utf-8") == raw_incident
+
+    protected = tmp_path / "live.json"
+    live_marker = {**loaded, "auth_transport_mode": "live_proxy"}
+    protected.write_text(json.dumps(live_marker), encoding="utf-8")
+    with pytest.raises(OrgScopeSuspensionError, match="live or unknown"):
+        clear_org_scope_suspension(**(clearance | {"incident_state_path": protected}))
+    from smartup.read_verifier import record_org_scope_incident
+
+    with pytest.raises(OrgScopeSuspensionError, match="live or unknown"):
+        record_org_scope_incident(
+            operation_id="price_type", path="/mock", classification="org_mismatch",
+            auth_transport_mode="mock_transport", notes="", incident_state_path=protected,
+        )
+    assert load_org_scope_incident(protected) == live_marker
+
+    cleared = clear_org_scope_suspension(**clearance)
     assert cleared["suspended"] is False
+    with (
+        patch.dict(os.environ, {"SMARTUP_INCIDENT_STATE_PATH": str(incident_file)}),
+        patch("httpx.Client", side_effect=AssertionError),
+        pytest.raises(OrgScopeSuspensionError, match="Phase 3A"),
+    ):
+        run_read_verification(
+            catalog, cfg, operation_ids=["price_type"], transport=None,
+            live_authorization=live_auth, live_auth_boundary=boundary, now=now,
+        )
     ok_payload = {"count": "1", "data": [{"code": "SYN", "name": "N"}]}
     ok_after = run_read_verification(
         catalog,

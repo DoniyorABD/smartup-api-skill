@@ -15,7 +15,9 @@ SmartUp API endpoints fall into three documented organizational isolation classe
 
 ## 2. Deployment-Owned Operational Infrastructure Blueprint
 
-Before re-enabling live verification or runtime operation activation in future releases (`Phase 2+`), operators must provision deployment-owned infrastructure satisfying `F21`, `F26`–`F28`, `F31`–`F34`, and `F36`:
+[Phase 3A](offline-verification.md) implements and tests the offline controls with synthetic evidence, short-lived signed grants and encrypted SQLite storage on a single host. Its authorization scope only permits mock replay. No live authorization, capture or activation is issued by these controls.
+
+Before re-enabling live verification or runtime operation activation, operators must provision deployment-owned infrastructure satisfying `F21`, `F26`–`F28`, `F31`–`F34`, and `F36`:
 
 1. **Trusted Deployment-Owned Authorization (`LiveAuthorizationBoundary`):**
    - Session clearance tokens issued out-of-band by an authorized operator, HMAC-signed with deployment-controlled key material (not caller-supplied strings).

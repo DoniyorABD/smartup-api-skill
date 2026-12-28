@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning prerelease tags.
 
+## [Unreleased]
+
+- Phase 3A adds `python -m smartup.offline_verification` for deterministic, one-page mock checks of all documented reads. JSON reports distinguish contract validation, pagination and organization scope. Live execution remains disabled.
+- Added signed offline grants, shared revocation and incident tracking, encrypted evidence storage and independent review. Run `python -m smartup.readiness` for a disposable rehearsal. A passing result preserves the Phase 3B suspension.
+- Restricted the legacy verifier to mock transport and protected live incident markers against mock replacement and clearance.
+
 ## [0.5.0-alpha] - Phases 2 through 2.2 (Core SDK, Integration Engine & Reliability/Security Hardening)
 
 ### Phase 2.2 data integrity fixes

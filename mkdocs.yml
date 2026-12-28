@@ -24,6 +24,7 @@ nav:
       - Reference Applications (Mock-Backed): en/reference-apps.md
       - Multilingual Benchmark (192 Cases): en/evaluation-benchmark.md
       - Request Contract Ledger: en/request-contract-ledger.md
+      - Offline Verification (Phase 3A): en/offline-verification.md
       - Live Verification & Org Isolation: en/live-verification-architecture.md
       - Org Isolation Incident & Checklist: en/org-isolation-and-suspension.md
       - Architecture: en/architecture.md
