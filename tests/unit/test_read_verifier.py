@@ -186,13 +186,15 @@ def test_org_scope_multi_org_leak_and_mismatch_detected_f15_f18() -> None:
     catalog = load_catalog(CANONICAL_CATALOG)
     cfg = _make_config(filial_code="SYN-F1")
 
+    other_id = 9_990_000_000_101
+
     def leak_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={
                 "order": [
                     {"filial_id": 101, "filial_code": "SYN-F1", "deal_id": 1},
-                    {"filial_id": 999, "filial_code": "OTHER-ORG", "deal_id": 2},
+                    {"filial_id": other_id, "filial_code": "OTHER-ORG", "deal_id": 2},
                 ],
                 "limits": {"has_limit": "Y", "left_limit_quant": 400},
             },
@@ -209,7 +211,7 @@ def test_org_scope_multi_org_leak_and_mismatch_detected_f15_f18() -> None:
     assert results[0].org_scope_confidence == OrgScopeConfidence.MULTI_ORG_LEAK_DETECTED.value
     assert results[0].error_classification == ErrorClassification.ORG_SCOPE_MISMATCH.value
     # Ensure leaked org IDs/codes are NEVER published in result
-    assert "999" not in json.dumps(results[0].to_dict())
+    assert str(other_id) not in json.dumps(results[0].to_dict())
     assert "OTHER-ORG" not in json.dumps(results[0].to_dict())
     # F18: Halted remaining ops
     assert results[1].outcome == VerificationOutcome.SKIPPED
@@ -382,12 +384,15 @@ def test_persistent_org_mismatch_suspension_subsequent_process_and_clearance_f21
     catalog = load_catalog(CANONICAL_CATALOG)
     cfg = _make_config()
     incident_file = tmp_path / "private_incident.json"
+    # Longer than any digit sequence in a timestamp or 12-character incident ID.
+    other_id = "9990000000101"
+    deal_id = "5001000000001"
 
     def mismatch_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={
-                "data": [{"filial_id": "999", "deal_id": "5001", "status": "B#N"}],
+                "data": [{"filial_id": other_id, "deal_id": deal_id, "status": "B#N"}],
                 "meta": {"count": "1", "next_cursor": "-1"},
             },
         )
@@ -404,10 +409,9 @@ def test_persistent_org_mismatch_suspension_subsequent_process_and_clearance_f21
     assert res[0].error_classification == ErrorClassification.ORG_SCOPE_MISMATCH.value
     assert res[1].outcome == VerificationOutcome.SKIPPED
 
-    # Incident file persisted cleanly without unexpected org ID '999' or deal_id '5001'
     raw_incident = incident_file.read_text(encoding="utf-8")
-    assert "999" not in raw_incident
-    assert "5001" not in raw_incident
+    assert other_id not in raw_incident
+    assert deal_id not in raw_incident
     loaded = load_org_scope_incident(incident_file)
     assert loaded is not None and loaded["suspended"] is True
 
