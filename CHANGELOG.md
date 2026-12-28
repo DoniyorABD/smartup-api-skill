@@ -5,6 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Sema
 
 ## [Unreleased]
 
+- Added `python -m smartup.offline_campaign` for a separately approved synthetic follow-up batch, shared incident checks, execution-time evidence review and a non-activating assessment. Older mock reports require a fresh capture to bind the request and fixture digests.
 - Started Phase 3B with `python -m smartup.phase3b`. The offline rehearsal tests separate mock administrator and issuer signatures, quota limits and one shared request reservation. Live verification remains suspended.
 
 - Phase 3A adds `python -m smartup.offline_verification` for deterministic, one-page mock checks of all documented reads. JSON reports distinguish contract validation, pagination and organization scope. Live execution remains disabled.

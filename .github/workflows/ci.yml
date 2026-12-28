@@ -54,6 +54,13 @@ jobs:
       - name: Rehearse the Phase 3B smoke probe offline with live access suspended
         run: uv run python -m smartup.phase3b
 
+      - name: Verify signed offline coverage of all 54 reads and the live hold
+        run: |
+          uv run python -m smartup.offline_campaign
+          status=0
+          uv run python -m smartup.readiness --require-phase3b || status=$?
+          test "$status" -eq 2
+
       - name: Validate documentation & SKILL.md
         run: uv run python tools/check_docs.py
 

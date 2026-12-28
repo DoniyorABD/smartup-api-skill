@@ -1,6 +1,7 @@
 """Offline Phase 3B controls must never authorize live verification."""
 
 import json
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -12,12 +13,12 @@ import pytest
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from smartup import deployment, phase3b
+from smartup import deployment, offline_campaign, phase3b
 from smartup.read_verifier import OrgScopeSuspensionError
 from smartup.sdk import OperationRegistry, OrganizationScopeError
 from smartup.sdk.config import MOCK_BASE_URL
 from smartup.security import SecurityError
-from smartup.verification_store import OPEN_INCIDENT, VerificationStore
+from smartup.verification_store import OPEN_INCIDENT, VerificationStore, canonical
 
 
 @pytest.fixture(scope="module")
@@ -45,10 +46,8 @@ def env(tmp_path, baseline, monkeypatch):
         administrator=admin.public_key(),
     )
 
-    def reopen(**changes):
-        return phase3b.OfflinePreflight(
-            VerificationStore(root, encryption_key=key), **(config | changes)
-        )
+    def reopen(service_type=phase3b.OfflinePreflight, **changes):
+        return service_type(VerificationStore(root, encryption_key=key), **(config | changes))
 
     service = reopen()
     grant = service.issue("operator", issuer)
@@ -321,3 +320,286 @@ def test_cli_failure_reports_hold_without_exception_details(monkeypatch, capsys)
     result = json.loads(raw)
     assert result["execution"] == "blocked"
     assert result["phase3b_ready"] is False
+
+
+@pytest.fixture
+def batch(env):
+    env.prepare()
+    marker = env.root / "synthetic-marker.json"
+    marker.write_bytes(canonical(env.store.load_incident()))
+
+    def worker(**changes):
+        return env.reopen(offline_campaign.OfflineCampaign, rehearsal_marker=marker, **changes)
+
+    service = worker()
+    run = env.run
+    service.exercise(run, simulated_remaining=24)
+
+    def sign(step, approve=True, **changes):
+        key = {"campaign_admin": env.admin, "campaign_issuer": env.issuer}.get(step, env.reviewer)
+        args = dict(
+            expected_digest=service.inspect_step(run, step)["digest"],
+            signer=key,
+            reviewer="reviewer" if key is env.reviewer else "",
+            approve=approve,
+        )
+        service.decide(run, step, **(args | changes))
+
+    def stage():
+        service.stage(run, ["order_export", "v2_inventory_list"])
+
+    def permit():
+        stage()
+        for step in ("smoke_review", "campaign_admin", "campaign_issuer"):
+            sign(step)
+
+    return SimpleNamespace(
+        service=service,
+        run=run,
+        marker=marker,
+        worker=worker,
+        sign=sign,
+        permit=permit,
+        stage=stage,
+    )
+
+
+def test_follow_up_is_distinct_bounded_and_requires_company_feed_opt_in(batch):
+    for invalid in (
+        [],
+        ["price_type"],
+        ["unknown"],
+        ["staff_export"],
+        ["order_import"],
+        ["order_change_status"],
+        ["order_export", "order_export"],
+        ["v2_order_list"],
+        ["v2_order_products_list"],
+    ):
+        with pytest.raises(SecurityError):
+            batch.service.stage(batch.run, invalid)
+    with pytest.raises(SecurityError, match="budget"):
+        batch.service.stage(
+            batch.run, ["order_export", "balance", "product_price", "extra_cost_export"]
+        )
+    batch.service.stage(batch.run, ["v2_order_list"], company_feeds=True)
+    snapshot = batch.service.inspect_step(batch.run, "smoke_review")
+    assert snapshot["evidence"]["plan"]["company_feeds"] is True
+    assert snapshot["evidence"]["plan"]["max_requests"] == 1
+
+
+def test_smoke_stop_cannot_be_overridden(env):
+    env.prepare()
+    path = env.root / "marker"
+    path.write_bytes(canonical(env.store.load_incident()))
+    service = env.reopen(offline_campaign.OfflineCampaign, rehearsal_marker=path)
+    with pytest.raises(SecurityError):
+        service.stage(env.run, ["order_export"])
+    service.exercise(env.run, simulated_remaining=21)
+    with pytest.raises(SecurityError, match="quota"):
+        service.stage(env.run, ["order_export"])
+
+
+def test_campaign_cannot_skip_review_or_replace_a_denial(env, batch):
+    batch.stage()
+    with pytest.raises(SecurityError):
+        batch.service.inspect_step(batch.run, "campaign_admin")
+    with pytest.raises(SecurityError):
+        batch.sign("smoke_review", signer=env.admin)
+    with pytest.raises(SecurityError):
+        batch.sign("smoke_review", expected_digest=env.decision["expected_digest"])
+    batch.sign("smoke_review")
+    with pytest.raises(SecurityError):
+        batch.sign("campaign_admin", signer=env.issuer)
+    batch.sign("campaign_admin", approve=False)
+    with pytest.raises(SecurityError):
+        batch.sign("campaign_admin")
+    with pytest.raises(SecurityError):
+        batch.service.execute_campaign(batch.run)
+    with pytest.raises(SecurityError):
+        batch.stage()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "deleted",
+        "mismatched",
+        "cleared",
+        "unreadable",
+        "new_incident",
+        "corrupt_permit",
+        "expired",
+        "revoked",
+        "wrong_key",
+        "changed_probe",
+    ],
+)
+def test_invalid_authority_or_local_incident_stops_before_campaign(env, batch, monkeypatch, fault):
+    batch.permit()
+    service = batch.worker()
+    if fault == "deleted":
+        batch.marker.unlink()
+    elif fault == "mismatched":
+        batch.marker.write_bytes(canonical(env.store.load_incident() | {"incident_id": "stale"}))
+    elif fault == "cleared":
+        batch.marker.write_bytes(canonical(env.store.load_incident() | {"suspended": False}))
+    elif fault == "unreadable":
+        batch.marker.write_bytes(b"not-json")
+    elif fault == "new_incident":
+        env.store.record_incident({"operation_id": "order_export"})
+    elif fault == "corrupt_permit":
+        with env.store.transaction() as conn:
+            conn.execute("UPDATE records SET sealed=? WHERE kind='campaign_issuer'", (b"bad",))
+    elif fault == "expired":
+        monkeypatch.setattr(deployment.time, "time", lambda: env.plan["expires"])
+    elif fault == "revoked":
+        env.service.revoke(env.grant.grant_id, env.issuer)
+    elif fault == "wrong_key":
+        service = batch.worker(administrator=Ed25519PrivateKey.generate().public_key())
+    elif fault == "changed_probe":
+        # Same row shape and count. Only the synthetic value changed.
+        data = env.registry.get("v2_inventory_list").synthetic_response_example["data"]
+        data[0]["name"] = "private-canary"
+    forbidden = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(offline_campaign, "_check_read", forbidden)
+    with pytest.raises(SecurityError):
+        service.execute_campaign(batch.run)
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["revoke", "marker", "mismatch", "contract", "dispatch"])
+def test_campaign_interruption_consumes_budget_without_partial_publication(
+    env, batch, monkeypatch, fault
+):
+    batch.permit()
+    original = offline_campaign._check_read
+
+    def interrupt(registry, op, *, before_dispatch):
+        if fault == "dispatch":
+            before_dispatch("wrong-digest")
+        row = original(registry, op, before_dispatch=before_dispatch)
+        if fault == "revoke":
+            env.service.revoke(env.grant.grant_id, env.issuer)
+        elif fault == "marker":
+            batch.marker.write_bytes(b"corrupt")
+        elif fault == "mismatch":
+            return {"status": "failed", "reason": "organization_mismatch"}
+        elif fault == "contract":
+            return {**row, "row_count": 0}
+        return row
+
+    read = Mock(side_effect=interrupt)
+    monkeypatch.setattr(offline_campaign, "_check_read", read)
+    for service in (batch.service, batch.worker()):
+        with pytest.raises(SecurityError):
+            service.execute_campaign(batch.run)
+    read.assert_called_once()
+    with env.store.transaction() as conn:
+        assert env.store.get(conn, "campaign_attempt", batch.run)["reserved"]
+        assert not conn.execute("SELECT 1 FROM records WHERE kind='campaign_results'").fetchone()
+    assert (env.store.load_incident()["incident_id"] != OPEN_INCIDENT) == (fault == "mismatch")
+
+
+def test_signed_results_rechecked_on_reopen_and_redacted(env, batch):
+    batch.permit()
+    service = batch.service
+    run = batch.run
+    with pytest.raises(SecurityError):
+        service.inspect_step(run, "result_review")
+    service.execute_campaign(run)
+    assert service.assess_campaign(run)["offline_campaign"] == "blocked"
+    with pytest.raises(SecurityError):
+        batch.worker().execute_campaign(run)
+    with pytest.raises(SecurityError):
+        batch.sign(
+            "result_review", expected_digest=service.inspect_step(run, "smoke_review")["digest"]
+        )
+    with pytest.raises(SecurityError):
+        batch.sign("result_review", signer=env.issuer)
+    batch.sign("result_review")
+    report = batch.worker().assess_campaign(run)
+    assert report["offline_campaign"] == "passed"
+    assert report["documented_reads_covered"] == 3
+    assert report["stop_reason"] == "request_budget"
+    assert report["phase3b_ready"] is report["activation_eligible"] is False
+    for secret in ("SYN-TENANT", run, "operator", "reviewer", "order_export", "Authorization"):
+        assert secret not in json.dumps(report)
+    raw = (env.root / "verification.sqlite").read_bytes()
+    assert b"order_export" not in raw and b"SYN-TENANT" not in raw
+    env.service.revoke(env.grant.grant_id, env.issuer)
+    assert service.assess_campaign(run)["offline_campaign"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    "kind", ["campaign_results", "result_review", "campaign_attempt", "mock_result"]
+)
+def test_tampered_history_invalidates_assessment(env, batch, kind):
+    batch.permit()
+    batch.service.execute_campaign(batch.run)
+    batch.sign("result_review")
+    with env.store.transaction() as conn:
+        conn.execute("UPDATE records SET sealed=? WHERE kind=?", (b"corrupt", kind))
+    verdict = batch.worker().assess_campaign(batch.run)
+    assert verdict["offline_campaign"] == "blocked" and verdict["phase3b_ready"] is False
+
+
+def test_full_campaign_cli_is_mock_only_even_with_live_settings(tmp_path, monkeypatch, capsys):
+    marker = tmp_path / "real-marker.json"
+    marker.write_bytes(b'{"suspended":true}')
+    monkeypatch.setenv("SMARTUP_INCIDENT_STATE_PATH", str(marker))
+    monkeypatch.setenv("SMARTUP_LIVE_TESTS", "1")
+    monkeypatch.setenv("SMARTUP_API_AUTH", "private-canary")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected network access")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbidden)
+    for arg in ("--live", "--clear-incident", "--base-url"):
+        with pytest.raises(SystemExit) as err:
+            offline_campaign.main([arg])
+        assert err.value.code == 2
+    assert offline_campaign.main([]) == 0
+    raw = capsys.readouterr().out
+    assert "private-canary" not in raw
+    result = json.loads(raw)
+    assert result["offline_campaign"] == "passed"
+    assert result["documented_reads_covered"] == 54
+    assert result["smoke_mock_requests"] == 1 and result["follow_up_mock_requests"] == 53
+    assert result["live_requests"] == 0 and result["stop_reason"] == "quota_floor"
+    assert result["phase3b_ready"] is result["activation_eligible"] is False
+    assert OPEN_INCIDENT in result["phase3b_blockers"]
+    assert marker.read_bytes() == b'{"suspended":true}'
+
+
+@pytest.mark.parametrize("status", [302, 429, 503, 200])
+def test_mock_http_faults_stop_without_retry_or_partial_evidence(env, batch, monkeypatch, status):
+    batch.service.stage(batch.run, ["v2_order_list", "balance"], company_feeds=True)
+    for step in ("smoke_review", "campaign_admin", "campaign_issuer"):
+        batch.sign(step)
+    calls = []
+    original = httpx.MockTransport.handle_request
+
+    def inject(transport, request):
+        calls.append(request.url)
+        response = original(transport, request)
+        if status == 200:
+            payload = response.json()
+            payload["data"][0]["filial_id"] = "987654321"
+            return httpx.Response(200, json=payload)
+        return httpx.Response(
+            status,
+            headers={"Location": "https://unexpected.invalid"},
+            json={"error": "sensitive-canary"},
+        )
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_request", inject)
+    with pytest.raises(SecurityError) as exc:
+        batch.service.execute_campaign(batch.run)
+    assert "sensitive-canary" not in str(exc.value) and "987654321" not in str(exc.value)
+    assert len(calls) == 1 and calls[0].host == "mock.smartup.invalid"
+    assert (env.store.load_incident()["incident_id"] != OPEN_INCIDENT) == (status == 200)
+    with env.store.transaction() as conn:
+        assert not conn.execute("SELECT 1 FROM records WHERE kind='campaign_results'").fetchone()

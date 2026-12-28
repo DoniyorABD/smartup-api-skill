@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from smartup import catalog
 from smartup.deployment import OfflineDeployment, _digest, _verify
 from smartup.models import OperationRisk
+from smartup.offline_verification import mock_probe_digest
 from smartup.read_verifier import BOUNDED_PROBE_REGISTRY, build_bounded_read_payload
 from smartup.readiness import live_hold
 from smartup.sdk import (
@@ -72,6 +73,7 @@ def _probe(registry: OperationRegistry) -> dict[str, Any]:
         "method": op.http_method,
         "path": _PATH,
         "project": "trade",
+        "mock_probe_digest": mock_probe_digest(op),
         "mock_tenant": "SYN-VERIFY",
         "mock_filial": "101",
         "body": body,
@@ -97,6 +99,7 @@ class OfflinePreflight(OfflineDeployment):
         operators: frozenset[str],
         reviewers: Mapping[str, Ed25519PublicKey],
         administrator: Ed25519PublicKey,
+        rehearsal_marker: Path | None = None,
     ) -> None:
         super().__init__(
             store,
@@ -112,8 +115,24 @@ class OfflinePreflight(OfflineDeployment):
         }:
             raise SecurityError("Separate administrator key required")
         self._administrator = administrator
+        self._marker = rehearsal_marker
+
+    def _check_marker(self, conn: sqlite3.Connection) -> None:
+        """Only compare a host-provided synthetic marker. Never clear either store."""
+        if self._marker is None:
+            raise SecurityError("Rehearsal incident marker required")
+        try:
+            if self._marker.is_symlink() or not self._marker.is_file():
+                raise SecurityError("Invalid rehearsal marker")
+            data = self._marker.read_bytes()
+        except OSError:
+            raise SecurityError("Rehearsal marker unavailable") from None
+        if data != canonical(self._store.current(conn)):
+            raise SecurityError("Local and shared rehearsal incidents disagree")
 
     def _plan(self, conn: sqlite3.Connection, run_id: str, probe: dict[str, Any]) -> dict[str, Any]:
+        if self._marker is not None:
+            self._check_marker(conn)
         run = self._approved_run(conn, run_id)
         report = run["report"]
         rows = [r for r in report["records"] if r["operation_id"] == _OP]
@@ -123,7 +142,7 @@ class OfflinePreflight(OfflineDeployment):
             or report["evidence_classification"] != "mock_observation"
             or len(rows) != 1
             or rows[0]["status"] != "passed"
-            or any(rows[0].get(k) != probe[k] for k in _HASHES)
+            or any(rows[0].get(k) != probe[k] for k in (*_HASHES, "mock_probe_digest"))
         ):
             raise SecurityError("Missing reviewed mock contract")
         grant = self._store.get(conn, "grant", run["grant"])["claims"]
@@ -238,7 +257,18 @@ class OfflinePreflight(OfflineDeployment):
             raise SecurityError("Mock organization mismatch") from None
         with self._store.transaction() as conn:
             self._check_permit(conn, run_id, probe)
-            self._store.put(conn, "mock_result", run_id, {"probe": probe, "result": result})
+            self._store.put(
+                conn,
+                "mock_result",
+                run_id,
+                {
+                    "probe": probe,
+                    "result": result,
+                    "recorded": int(time.time()),
+                    "remaining": simulated_remaining - 1,
+                    "attempt": self._store.get(conn, "mock_attempt", run_id),
+                },
+            )
         return result
 
 
@@ -318,6 +348,35 @@ def _smoke(
     }
 
 
+def prepare_demo(
+    service: OfflinePreflight,
+    issuer: Ed25519PrivateKey,
+    reviewer: Ed25519PrivateKey,
+    admin: Ed25519PrivateKey,
+) -> tuple[str, str]:
+    """Create a disposable signed mock run for the two offline CLI rehearsals."""
+    grant = service.issue("operator", issuer)
+    run = service.capture(grant)
+    service.review(
+        run,
+        expected_digest=service.inspect(run)["digest"],
+        reviewer="reviewer",
+        signer=reviewer,
+        approve=True,
+    )
+    service.record_mock_decision(
+        run,
+        expected_digest=service.inspect_plan(run)["digest"],
+        signer=admin,
+        isolated=True,
+        read_only=True,
+        synthetic_only=True,
+        approve=True,
+    )
+    service.countersign(run, signer=issuer)
+    return run, grant.grant_id
+
+
 def rehearse() -> dict[str, Any]:
     issuer, reviewer, admin = (Ed25519PrivateKey.generate() for _ in range(3))
     with tempfile.TemporaryDirectory() as tmp:
@@ -332,28 +391,10 @@ def rehearse() -> dict[str, Any]:
             reviewers={"reviewer": reviewer.public_key()},
             administrator=admin.public_key(),
         )
-        grant = service.issue("operator", issuer)
-        run = service.capture(grant)
-        service.review(
-            run,
-            expected_digest=service.inspect(run)["digest"],
-            reviewer="reviewer",
-            signer=reviewer,
-            approve=True,
-        )
-        service.record_mock_decision(
-            run,
-            expected_digest=service.inspect_plan(run)["digest"],
-            signer=admin,
-            isolated=True,
-            read_only=True,
-            synthetic_only=True,
-            approve=True,
-        )
-        service.countersign(run, signer=issuer)
+        run, grant_id = prepare_demo(service, issuer, reviewer, admin)
         before = store.load_incident()
         result = service.exercise(run, simulated_remaining=21)
-        service.revoke(grant.grant_id, issuer)
+        service.revoke(grant_id, issuer)
         if (
             before != store.load_incident()
             or result["phase3b_ready"] is not False
