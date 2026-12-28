@@ -21,8 +21,9 @@ Implemented in [read_verifier.py](../../src/smartup/read_verifier.py) and [verif
 
 - **Private incident lock:** Stored outside git at `~/.cache/smartup-api-skill/org_scope_incident_lock.json` (overridable via `SMARTUP_INCIDENT_STATE_PATH`). Never committed to version control.
 - **Sanitized lock contents:** Contains only schema version, `suspended: true`, opaque incident ID, UTC timestamp, `operation_id`, `path`, `classification`, transport mode, and sanitized summary (`zero` organization IDs, account names, or returned business records).
-- **Concurrency & cross-process enforcement:** File-locked via `fcntl.flock` and written atomically via `os.replace`. Checked by [`assert_no_org_scope_suspension`](../../src/smartup/read_verifier.py) at the start of [`run_read_verification`](../../src/smartup/read_verifier.py) **and** inside the loop before every outbound HTTP call so concurrent batches stop immediately.
-- **Authorized clearance gate:** [`clear_org_scope_suspension`](../../src/smartup/read_verifier.py) refuses to lift suspension unless `isolation_confirmed=True` (CLI `--confirm-isolation`), non-empty `--operator-id`, and non-empty `--review-note` are explicitly supplied.
+- **Concurrency and cross-process enforcement** use SQLite `BEGIN IMMEDIATE` and atomic replacement of the local JSON marker. The verifier checks suspension before each mock request.
+- **Clearance** is restricted to mock markers and requires a signed authorization and matching operator. CLI flags alone cannot clear a suspension. A refusal from shared storage leaves the local marker intact.
+- **Managed offline verification** uses a [separate encrypted store](offline-verification.md) shared across workers. It starts suspended with `ORG-INC-FD98750B16B3` and cannot clear an incident. Neither a mock clearance nor a legacy signed sandbox token enables live transport.
 
 ## 3. Private Administrator Investigation Checklist
 

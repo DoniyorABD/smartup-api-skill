@@ -34,7 +34,6 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from smartup.auth import (
-    AuthMode,
     LiveAuthorizationBoundary,
     LiveVerificationAuthorization,
     SharedIncidentStateStore,
@@ -285,6 +284,16 @@ def record_org_scope_incident(
         "investigation_status": "pending_operator_review",
     }
     with _incident_file_lock(state_path):
+        if auth_transport_mode == "mock_transport" and state_path.exists():
+            try:
+                previous = json.loads(state_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError) as exc:
+                raise OrgScopeSuspensionError("Cannot replace corrupt incident") from exc
+            if (
+                not isinstance(previous, dict)
+                or previous.get("auth_transport_mode") != "mock_transport"
+            ):
+                raise OrgScopeSuspensionError("Cannot replace a live or unknown incident")
         _atomic_write_json(state_path, incident)
     if shared_incident_store is not None:
         shared_incident_store.record_incident(incident)
@@ -305,7 +314,7 @@ def clear_org_scope_suspension(
     shared_incident_store: SharedIncidentStateStore | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Clear F21 org-scope suspension only via trusted LiveAuthorizationBoundary clearance (F32)."""
+    """Clear only a mock F21 marker with trusted LiveAuthorizationBoundary clearance (F32)."""
     if isolation_confirmed is not True:
         raise OrgScopeSuspensionError(
             "Refusing to clear suspension: isolation_confirmed must be explicitly True"
@@ -347,6 +356,8 @@ def clear_org_scope_suspension(
             if not isinstance(loaded, dict):
                 raise OrgScopeSuspensionError("Refusing to clear corrupt incident state")
             existing = loaded
+        if existing.get("auth_transport_mode") != "mock_transport":
+            raise OrgScopeSuspensionError("Phase 3A cannot clear a live or unknown incident")
         updated = {
             **existing,
             "suspended": False,
@@ -356,9 +367,9 @@ def clear_org_scope_suspension(
             "clearance_authorization_id": live_authorization.authorization_id,
             "operator_review_note": sanitize_error_message(review_note.strip()),
         }
+        if shared_incident_store is not None:
+            shared_incident_store.clear_incident(updated)
         _atomic_write_json(state_path, updated)
-    if shared_incident_store is not None:
-        shared_incident_store.clear_incident(updated)
     return updated
 
 
@@ -1609,11 +1620,10 @@ def run_read_verification(
                 f"Live verification authorization rejected: {exc}"
             ) from exc
 
-    auth_transport_mode = (
-        "mock_transport"
-        if transport is not None
-        else ("live_proxy" if config.auth_mode == AuthMode.PROXY else "live_basic")
-    )
+    # Phase 3A has no live execution path, even with a legacy signed sandbox token.
+    if not isinstance(transport, httpx.MockTransport):
+        raise OrgScopeSuspensionError("Live SmartUp verification remains suspended in Phase 3A")
+    auth_transport_mode = "mock_transport"
 
     by_id = {op.id: op for op in catalog.operations}
     if operation_ids is not None:

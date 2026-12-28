@@ -48,6 +48,9 @@ jobs:
       - name: Verify bounded read contracts against synthetic fixtures
         run: uv run python -m smartup.offline_verification
 
+      - name: Rehearse offline authorization, evidence review and revocation
+        run: uv run python -m smartup.readiness
+
       - name: Validate documentation & SKILL.md
         run: uv run python tools/check_docs.py
 
