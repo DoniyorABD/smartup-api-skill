@@ -601,6 +601,9 @@ def test_f_2_08_sqlite_v1_to_v2_migration_and_version_guard(tmp_path: Path) -> N
     storage = SqliteSyncStorage(db_path)
     assert storage.schema_version() == 2
 
+    assert storage.load_active_generation(
+        tenant_id="t_v1", filial_id="101", stream_name="orders_custom"
+    ) == 3
     # Idempotent re-init preserves rows cleanly
     storage.init_schema()
     migrated = storage.load_target_records(

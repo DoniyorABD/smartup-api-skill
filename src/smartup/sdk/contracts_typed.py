@@ -379,7 +379,11 @@ def validate_and_parse_response(
 
     for row in raw_rows:
         if not isinstance(row, Mapping):
-            continue
+            # A discarded row could turn a malformed full snapshot into a valid empty one.
+            raise ResponseValidationError(
+                "Response collection contains a non-object row",
+                operation_id=operation.id,
+            )
         raw_dict = dict(row)
         preserved_raw_rows.append(raw_dict)
         if not known_row_keys:

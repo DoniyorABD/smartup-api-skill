@@ -148,6 +148,7 @@ jobs:
               authorized_filial_ids=frozenset({'101'}),
           )
           assert mig_rows == {('101', 'MIG-1'): Decimal('77.7700')}, mig_rows
+          assert storage.load_active_generation(tenant_id='tenant_mig', filial_id='101', stream_name='orders_legacy') == 1
           # Idempotent re-init keeps version 2 cleanly
           storage.init_schema()
           assert storage.schema_version() == 2
@@ -178,6 +179,23 @@ jobs:
               alt_res = eng.sync_stream('v2_order_list', stream_name='alt_pg_stream', snapshot_mode='full', run_id='pg-alt')
               assert alt_res.reconciliation.reconciled is True
               assert storage.load_target_records(tenant_id='pg_ci_tenant', stream_name='v2_order_list', authorized_filial_ids=frozenset({'201'})) == {('201', 'PG-1'): Decimal('100.2500'), ('201', 'PG-2'): Decimal('49.7500')}
+
+              # F-2-16. Reopening after a failed first publication must leave no active generation.
+              key = dict(tenant_id='pg_ci_tenant', filial_id='201', stream_name='restart_check')
+              try:
+                  eng.sync_stream('v2_order_list', stream_name='restart_check', simulate_failure_during_publication=True)
+                  raise AssertionError('expected publication failure')
+              except RuntimeError as exc:
+                  assert 'Simulated mid-publication' in str(exc)
+              reopened = PostgresSyncStorage(dsn)
+              checkpoint = reopened.load_checkpoint(**key)
+              assert checkpoint.extraction_completed and not checkpoint.published
+              assert reopened.load_active_generation(**key) is None
+              retry = SynchronizationEngine(client, reopened).sync_stream(
+                  'v2_order_list', stream_name='restart_check', start_new_generation=True
+              )
+              assert retry.reconciliation.reconciled
+              assert PostgresSyncStorage(dsn).load_active_generation(**key) == retry.sync_generation
 
               # Failed mid-publication full gen preserves prior published generation atomically
               step['gen'] = 2

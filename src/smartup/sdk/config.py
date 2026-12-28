@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -132,6 +134,18 @@ class OrganizationContext:
             f"code_mapping_count={len(self.filial_codes_by_id())}, "
             f"strict_single_branch={self.strict_single_branch})"
         )
+
+
+def compute_scope_digest(org: OrganizationContext) -> str:
+    """Bind resumable state to the tenant, selected branch and complete permission set."""
+    scope = (
+        org.tenant_id,
+        org.filial_id,
+        org.strict_single_branch,
+        sorted(org.allowed_filial_ids),
+        sorted(org.filial_codes_by_id().items()),
+    )
+    return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
 
 
 @runtime_checkable

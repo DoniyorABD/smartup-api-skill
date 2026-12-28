@@ -7,7 +7,6 @@ import json
 import sqlite3
 import threading
 import time
-import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from smartup.read_verifier import OrgScopeModel, classify_org_scope_model
 from smartup.sdk.client import SmartUpClient
 from smartup.sdk.config import OrganizationContext
+from smartup.sdk.config import compute_scope_digest as compute_scope_digest
 from smartup.sdk.errors import (
     ConfigurationError,
     OrganizationScopeError,
@@ -383,17 +383,6 @@ class SyncStorageAdapter(Protocol):
         simulate_failure_during_publication: bool = False,
     ) -> int:
         ...
-
-
-def compute_scope_digest(org: OrganizationContext) -> str:
-    """Compute canonical digest of authorized branch permissions & explicit code bindings."""
-    code_pairs = ",".join(f"{k}={v}" for k, v in sorted(org.filial_codes_by_id().items()))
-    raw = (
-        f"strict={org.strict_single_branch}|"
-        f"{','.join(sorted(org.allowed_filial_ids))}|"
-        f"{code_pairs}"
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _parse_optional_decimal(
@@ -788,9 +777,7 @@ class SqliteSyncStorage:
     backend_name = "sqlite"
 
     def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self._thread_lock = threading.Lock()
-        self._stream_locks: dict[tuple[str, str, str], threading.Lock] = {}
+        self.db_path = Path(db_path).resolve()
         self.init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -841,7 +828,8 @@ class SqliteSyncStorage:
                 r[1]
                 for r in conn.execute("PRAGMA table_info(fact_orders)").fetchall()
             }
-            if fact_cols and "stream_name" not in fact_cols:
+            legacy_facts = bool(fact_cols) and "stream_name" not in fact_cols
+            if legacy_facts:
                 cp_rows = conn.execute(
                     "SELECT tenant_id, filial_id, stream_name, sync_generation, "
                     "extraction_completed FROM sync_checkpoints"
@@ -1025,11 +1013,6 @@ class SqliteSyncStorage:
                     sync_generation INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (tenant_id, stream_name, filial_id, deal_id)
                 );
-                CREATE TABLE IF NOT EXISTS sync_leases (
-                    lock_key TEXT PRIMARY KEY,
-                    holder_id TEXT NOT NULL,
-                    acquired_at REAL NOT NULL
-                );
                 CREATE INDEX IF NOT EXISTS idx_sqlite_fact_scope
                     ON fact_orders (tenant_id, stream_name, filial_id);
                 CREATE INDEX IF NOT EXISTS idx_sqlite_staged_gen
@@ -1038,17 +1021,24 @@ class SqliteSyncStorage:
                     );
                 """
             )
-            # Backfill sync_active_generations for migrated completed checkpoints
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO sync_active_generations(
-                    tenant_id, filial_id, stream_name, active_generation
+            # Only v1 had no publication flag. Never infer publication from extraction
+            # on restart, even if a failed generation reached the terminal cursor.
+            if legacy_facts:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO sync_active_generations(
+                        tenant_id, filial_id, stream_name, active_generation
+                    )
+                    SELECT tenant_id, filial_id, stream_name, sync_generation
+                    FROM sync_checkpoints AS cp
+                    WHERE extraction_completed = 1 AND next_cursor = '-1'
+                      AND EXISTS (
+                        SELECT 1 FROM fact_orders AS f WHERE f.tenant_id = cp.tenant_id
+                        AND f.filial_id = cp.filial_id AND f.stream_name = cp.stream_name
+                        AND f.sync_generation = cp.sync_generation
+                      )
+                    """
                 )
-                SELECT tenant_id, filial_id, stream_name, sync_generation
-                FROM sync_checkpoints
-                WHERE extraction_completed = 1 AND next_cursor = '-1'
-                """
-            )
             conn.execute(
                 "INSERT OR IGNORE INTO sync_schema_migrations(version, description) VALUES (?, ?)",
                 (SYNC_SCHEMA_VERSION, "Atomic staged generations, stream-scoped facts, & leases"),
@@ -1070,55 +1060,26 @@ class SqliteSyncStorage:
         stream_name: str,
         timeout_seconds: float = 10.0,
     ) -> Iterator[None]:
-        key = (tenant_id, filial_id, stream_name)
-        with self._thread_lock:
-            t_lock = self._stream_locks.setdefault(key, threading.Lock())
-        if not t_lock.acquire(timeout=timeout_seconds):
-            raise ConfigurationError("Timed out waiting for process thread stream lock")
-        lock_key = f"{tenant_id}|{filial_id}|{stream_name}"
-        holder_id = uuid.uuid4().hex
-        deadline = time.monotonic() + timeout_seconds
+        """Hold a per-stream SQLite writer lock until the worker closes or exits."""
+        # A separate file lets the data connection commit each staged page. SQLite
+        # releases its OS lock on process death. Never unlink the lock file while
+        # another worker may be waiting on the same inode.
+        key = json.dumps([tenant_id, filial_id, stream_name]).encode()
+        stream_id = hashlib.sha256(key).hexdigest()
+        lock_path = self.db_path.with_name(f"{self.db_path.name}.{stream_id}.lock.sqlite")
+        conn = sqlite3.connect(lock_path, timeout=timeout_seconds, isolation_level=None)
         try:
-            while True:
-                conn = self._connect()
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    now = time.time()
-                    conn.execute("DELETE FROM sync_leases WHERE acquired_at < ?", (now - 300.0,))
-                    cur = conn.execute(
-                        "INSERT OR IGNORE INTO sync_leases(lock_key, holder_id, acquired_at) "
-                        "VALUES (?, ?, ?)",
-                        (lock_key, holder_id, now),
-                    )
-                    conn.commit()
-                    if cur.rowcount == 1:
-                        break
-                except Exception:
-                    if conn.in_transaction:
-                        conn.rollback()
-                    raise
-                finally:
-                    conn.close()
-                if time.monotonic() >= deadline:
-                    raise ConfigurationError(
-                        "Timed out acquiring durable SQLite stream lease (concurrent run active)"
-                    )
-                time.sleep(0.02)
             try:
-                yield
-            finally:
-                conn_rel = self._connect()
-                try:
-                    conn_rel.execute("BEGIN IMMEDIATE")
-                    conn_rel.execute(
-                        "DELETE FROM sync_leases WHERE lock_key = ? AND holder_id = ?",
-                        (lock_key, holder_id),
-                    )
-                    conn_rel.commit()
-                finally:
-                    conn_rel.close()
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                raise ConfigurationError(
+                    "Timed out acquiring SQLite stream lock (concurrent run active)"
+                ) from exc
+            yield
         finally:
-            t_lock.release()
+            conn.close()
 
     def load_checkpoint(
         self, *, tenant_id: str, filial_id: str, stream_name: str
@@ -1737,6 +1698,7 @@ class PostgresSyncStorage:
 
                 # Non-destructive v1 -> v2 migration on existing fact_orders
                 cur.execute("SELECT to_regclass('public.fact_orders')")
+                legacy_facts = False
                 fo_reg = cur.fetchone()
                 if fo_reg and fo_reg[0] is not None:
                     cur.execute(
@@ -1744,7 +1706,8 @@ class PostgresSyncStorage:
                         "WHERE table_schema = 'public' AND table_name = 'fact_orders'"
                     )
                     fo_cols = {str(r[0]) for r in cur.fetchall()}
-                    if "stream_name" not in fo_cols:
+                    legacy_facts = "stream_name" not in fo_cols
+                    if legacy_facts:
                         cur.execute(
                             "ALTER TABLE fact_orders "
                             "ADD COLUMN stream_name TEXT NOT NULL DEFAULT 'v2_order_list'"
@@ -1802,17 +1765,23 @@ class PostgresSyncStorage:
                     "sync_generation INTEGER NOT NULL DEFAULT 1",
                 ):
                     cur.execute(alter_sql)
-                cur.execute(
-                    """
-                    INSERT INTO sync_active_generations(
-                        tenant_id, filial_id, stream_name, active_generation
+                if legacy_facts:
+                    cur.execute(
+                        """
+                        INSERT INTO sync_active_generations(
+                            tenant_id, filial_id, stream_name, active_generation
+                        )
+                        SELECT tenant_id, filial_id, stream_name, sync_generation
+                        FROM sync_checkpoints AS cp
+                        WHERE extraction_completed = TRUE AND next_cursor = '-1'
+                          AND EXISTS (
+                            SELECT 1 FROM fact_orders AS f WHERE f.tenant_id = cp.tenant_id
+                            AND f.filial_id = cp.filial_id AND f.stream_name = cp.stream_name
+                            AND f.sync_generation = cp.sync_generation
+                          )
+                        ON CONFLICT (tenant_id, filial_id, stream_name) DO NOTHING
+                        """
                     )
-                    SELECT tenant_id, filial_id, stream_name, sync_generation
-                    FROM sync_checkpoints
-                    WHERE extraction_completed = TRUE AND next_cursor = '-1'
-                    ON CONFLICT (tenant_id, filial_id, stream_name) DO NOTHING
-                    """
-                )
                 cur.execute(
                     "INSERT INTO sync_schema_migrations(version, description) "
                     "VALUES (%s, %s) ON CONFLICT (version) DO NOTHING",
@@ -2488,6 +2457,19 @@ class SynchronizationEngine:
                     reconciliation=empty_report,
                 )
 
+            # A completed checkpoint must be just as specific as a partial continuation.
+            if cp is not None and not start_new_generation:
+                if cp.operation_id != operation_id:
+                    raise PaginationError(
+                        "Cannot resume checkpoint created by a different operation",
+                        operation_id=operation_id,
+                    )
+                if cp.filter_hash != filter_hash or cp.contract_hash != contract_hash:
+                    raise PaginationError(
+                        "Checkpoint filter or contract changed; start a new generation",
+                        operation_id=operation_id,
+                    )
+
             # No-op resume for already published complete checkpoint
             if prior_cursor == "-1" and prior_completed and not start_new_generation:
                 report = self.reconcile(
@@ -2521,7 +2503,6 @@ class SynchronizationEngine:
                 )
 
             resume_cont: ContinuationState | None = None
-            resuming_partial_page = False
             if start_new_generation or cp is None:
                 active_gen = self.storage.next_generation_number(
                     tenant_id=org.tenant_id, filial_id=org.filial_id, stream_name=s_name
@@ -2540,11 +2521,6 @@ class SynchronizationEngine:
                 start_cursor = "0"
             else:
                 active_gen = cp.sync_generation
-                if cp.operation_id and cp.operation_id != operation_id:
-                    raise PaginationError(
-                        "Cannot resume checkpoint created by a different operation",
-                        operation_id=operation_id,
-                    )
                 if cp.continuation_json:
                     resume_cont = ContinuationState.from_json(cp.continuation_json)
                     resume_cont.assert_compatible(
@@ -2555,7 +2531,6 @@ class SynchronizationEngine:
                         scope_digest=scope_digest,
                         sync_generation=active_gen,
                     )
-                    resuming_partial_page = resume_cont.partial_page_consumed
                     start_cursor = resume_cont.cursor
                 else:
                     start_cursor = "0" if prior_cursor == "-1" else prior_cursor
@@ -2661,11 +2636,9 @@ class SynchronizationEngine:
                     rows=page_rows_checked,
                     entity_id_key=entity_id_key,
                     amount_key=amount_key,
-                    record_duplicates=(not resuming_partial_page),
                     simulate_failure_after_stage=simulate_failure_after_stage,
                 )
                 total_staged += staged_now
-                resuming_partial_page = False
 
             pag = self.client.last_stream_pagination
             extraction_completed = bool(pag and pag.completed)

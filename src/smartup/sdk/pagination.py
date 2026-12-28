@@ -48,6 +48,8 @@ class ContinuationState:
     last_cursor: str | None = None
     next_cursor: str | None = None
     partial_page_consumed: bool = False
+    consumed_in_page: int = 0
+    partial_page_digest: str = ""
 
     def to_json(self) -> str:
         return json.dumps(
@@ -65,6 +67,8 @@ class ContinuationState:
                 "last_cursor": self.last_cursor,
                 "next_cursor": self.next_cursor,
                 "partial_page_consumed": self.partial_page_consumed,
+                "consumed_in_page": self.consumed_in_page,
+                "partial_page_digest": self.partial_page_digest,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -112,6 +116,8 @@ class ContinuationState:
             last_cursor=(str(data["last_cursor"]) if data.get("last_cursor") is not None else None),
             next_cursor=(str(data["next_cursor"]) if data.get("next_cursor") is not None else None),
             partial_page_consumed=bool(data.get("partial_page_consumed", False)),
+            consumed_in_page=data.get("consumed_in_page", 0),
+            partial_page_digest=data.get("partial_page_digest", ""),
         )
 
     def assert_compatible(
@@ -129,21 +135,28 @@ class ContinuationState:
                 "Checkpoint continuation incompatible with operation or pagination mode",
                 operation_id=operation_id,
             )
-        if self.filter_hash and filter_hash and self.filter_hash != filter_hash:
+        if not filter_hash or self.filter_hash != filter_hash:
             raise PaginationError(
                 "Checkpoint continuation filter_hash mismatch; start new generation",
                 operation_id=operation_id,
             )
-        if self.contract_hash and contract_hash and self.contract_hash != contract_hash:
+        if not contract_hash or self.contract_hash != contract_hash:
             raise PaginationError(
                 "Checkpoint continuation contract_hash mismatch; start new generation",
                 operation_id=operation_id,
             )
-        if self.scope_digest and scope_digest and self.scope_digest != scope_digest:
+        if not scope_digest or self.scope_digest != scope_digest:
             raise PaginationError(
                 "Checkpoint continuation scope_digest mismatch",
                 operation_id=operation_id,
             )
+        if (
+            type(self.consumed_in_page) is not int
+            or self.consumed_in_page < 0
+            or self.partial_page_consumed != (self.consumed_in_page > 0)
+            or self.partial_page_consumed != bool(self.partial_page_digest)
+        ):
+            raise PaginationError("Invalid partial page position", operation_id=operation_id)
         if sync_generation is not None and self.sync_generation != sync_generation:
             raise PaginationError(
                 "Checkpoint continuation sync_generation mismatch",
@@ -346,6 +359,8 @@ class PaginationTracker:
     last_cursor: str | None = None
     next_cursor: str | None = None
     partial_page_consumed: bool = False
+    consumed_in_page: int = 0
+    partial_page_digest: str = ""
     completed: bool = False
     completeness: PaginationCompleteness = PaginationCompleteness.INCOMPLETE_UNKNOWN
     incomplete_reason: str | None = None
@@ -401,6 +416,8 @@ class PaginationTracker:
                 scope_digest=self.scope_digest,
                 sync_generation=self.sync_generation,
             )
+            self.consumed_in_page = self.continuation.consumed_in_page
+            self.partial_page_digest = self.continuation.partial_page_digest
             self.cursor = self.continuation.cursor
             self.offset = self.continuation.offset
             self.page_number = self.continuation.page_number
@@ -469,13 +486,21 @@ class PaginationTracker:
         return body, headers
 
     def clip_rows_to_budget(self, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-        """Truncate incoming rows to remaining max_rows without overrunning budget."""
-        if self.max_rows is None:
-            return rows, False
-        remaining = max(0, self.max_rows - self.rows_returned)
-        if len(rows) > remaining:
-            return rows[:remaining], True
-        return rows, False
+        """Replay a clipped page only if its contents still match the checkpoint."""
+        start = self.consumed_in_page
+        if start and (
+            start >= len(rows) or _canonical_page_digest(rows) != self.partial_page_digest
+        ):
+            raise PaginationError(
+                "Partial page changed since checkpoint", operation_id=self.operation.id
+            )
+        if self.max_rows is not None:
+            stop = start + max(0, self.max_rows - self.rows_returned)
+            if stop < len(rows):
+                self.consumed_in_page = stop
+                self.partial_page_digest = _canonical_page_digest(rows)
+                return rows[start:stop], True
+        return rows[start:], False
 
     def observe_page(
         self,
@@ -507,6 +532,12 @@ class PaginationTracker:
             self.next_cursor = self.last_cursor
             return False
 
+        # Offset and terminal checks refer to the whole page, including the prefix
+        # delivered by a previous call. The current budget counts only new rows.
+        page_count = self.consumed_in_page + len(rows)
+        self.consumed_in_page = 0
+        self.partial_page_digest = ""
+        self.partial_page_consumed = False
         mode = self.operation.pagination.mode
         terminal = False
         if mode == "cursor-headers":
@@ -560,8 +591,8 @@ class PaginationTracker:
                 self.completeness = PaginationCompleteness.INCOMPLETE_UNKNOWN
                 self.incomplete_reason = "unexpected_empty_page_before_total_count"
                 return False
-            if (len(rows) < lim and total_count is None) or (
-                total_count is not None and self.offset + len(rows) >= total_count
+            if (page_count < lim and total_count is None) or (
+                total_count is not None and self.offset + page_count >= total_count
             ):
                 terminal = True
             else:
@@ -571,7 +602,7 @@ class PaginationTracker:
                     self.completeness = PaginationCompleteness.INCOMPLETE_DUPLICATE_PAGE
                     self.incomplete_reason = "duplicate_page_detected"
                     return False
-                self.offset += lim
+                self.offset += page_count
         elif mode == "page-number":
             if len(rows) == 0:
                 terminal = True
@@ -630,6 +661,8 @@ class PaginationTracker:
             last_cursor=self.last_cursor,
             next_cursor=self.next_cursor,
             partial_page_consumed=self.partial_page_consumed,
+            consumed_in_page=self.consumed_in_page,
+            partial_page_digest=self.partial_page_digest,
         )
 
     def build_result(self) -> PaginationResult:

@@ -23,7 +23,7 @@ This document defines the public vs internal boundaries and full interface inven
 | Normalization | `smartup.sdk.normalization` | `normalize_decimal`, `normalize_quantity`, `normalize_identifier`, `normalize_currency_code`, `normalize_temporal`, `normalize_boolean_flag`, `normalize_status_code`, `normalize_row` | Finite `Decimal` parsing, leading-zero string preservation, strict null/empty handling |
 | Errors | `smartup.sdk.errors` | `SmartUpError` + `18` typed subclasses | Sanitized structured diagnostics (`to_sanitized_dict()`) free of secrets |
 | Observability | `smartup.sdk.observability` | `VerificationMetadata`, `MockEvidenceRecorder` | Contract-hashed mock telemetry prevented from becoming live evidence |
-| Sync Engine | `smartup.sdk.sync_engine` | `SynchronizationEngine`, `SyncStorageAdapter`, `InMemorySyncStorage`, `SqliteSyncStorage`, `PostgresSyncStorage`, `SyncCheckpoint`, `SyncReconciliationReport`, `SyncRunOutcome`, `SYNC_SCHEMA_VERSION` | Atomic staged generation publication (`v2`), `v1 -> v2` migration, durable leases, `source_manifest`, stream-scoped `fact_orders`, exact `Decimal` reconciliation |
+| Sync Engine | `smartup.sdk.sync_engine` | `SynchronizationEngine`, `SyncStorageAdapter`, `InMemorySyncStorage`, `SqliteSyncStorage`, `PostgresSyncStorage`, `SyncCheckpoint`, `SyncReconciliationReport`, `SyncRunOutcome`, `SYNC_SCHEMA_VERSION` | Atomic staged generation publication (`v2`), `v1 -> v2` migration, per-stream locks, `source_manifest`, stream-scoped `fact_orders`, exact `Decimal` reconciliation |
 | Benchmarks | `smartup.sdk.benchmarks` | `run_sdk_benchmarks`, `run_streaming_scale_benchmarks` | Synthetic latency, O(1) memory streaming scale (`10k`–`100k`), and `tracemalloc` harness |
 
 ---

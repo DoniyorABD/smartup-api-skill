@@ -126,7 +126,13 @@ with SmartUpClient.from_fixture("demo", filial_id="101") as client:
     print(outcome.run_outcome, outcome.active_published_generation, outcome.reconciliation.reconciled)
 ```
 
-Supports `InMemorySyncStorage`, `SqliteSyncStorage` (auto-migrating `v1 -> v2` schemas non-destructively with `sync_leases` multi-process locks), and `PostgresSyncStorage` (`pg_advisory_lock`, `POSTGRES_DDL` verified against PostgreSQL 16 in CI). Full snapshots stage into `staged_orders` and swap atomically so active target rows remain intact if staging, reconciliation, or publication fails.
+Supports `InMemorySyncStorage`, `SqliteSyncStorage` (auto-migrating `v1 -> v2` schemas non-destructively with per-stream SQLite locks), and `PostgresSyncStorage` (`pg_advisory_lock`, `POSTGRES_DDL` verified against PostgreSQL 16 in CI). Full snapshots stage into `staged_orders` and swap atomically so active target rows remain intact if staging, reconciliation, or publication fails.
+
+### Upgrading to Phase 2.2
+
+- Stop older workers before upgrading. Each SQLite stream now holds a transaction on a separate `*.lock.sqlite` file next to the data file. Keep these files in place while workers run. A worker exit releases its lock automatically.
+- Restart older reads with a fresh continuation and use `start_new_generation=True` for a fresh full sync. Phase 2.2 binds checkpoints to the tenant, selected branch, allowed branches, code mappings and strictness. A changed operation, contract or filter also requires a new generation.
+- If a row budget stops a read mid-page, resume with the same page size. The SDK checks that the replayed page is unchanged before returning the remaining rows. Restart the read if that check fails.
 
 ---
 

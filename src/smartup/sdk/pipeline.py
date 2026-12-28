@@ -9,7 +9,7 @@ from typing import Any
 
 from smartup.models import OperationRisk, OperationSpec
 from smartup.read_verifier import OrgScopeConfidence, resolve_project_code
-from smartup.sdk.config import OrganizationContext, SmartUpConfig
+from smartup.sdk.config import OrganizationContext, SmartUpConfig, compute_scope_digest
 from smartup.sdk.contracts_typed import (
     ContractValidationMode,
     ParsedContractResult,
@@ -220,6 +220,10 @@ def prepare_read_stage(
     _, _, op_hash = registry.contract_hashes(op.id)
     filter_hash = compute_request_filter_hash(request.payload)
 
+    scope_digest = compute_scope_digest(config.organization)
+    if request.scope_digest and request.scope_digest != scope_digest:
+        raise PaginationError("Request scope_digest mismatch", operation_id=op.id)
+
     tracker = PaginationTracker(
         operation=op,
         base_payload=dict(request.payload),
@@ -231,7 +235,7 @@ def prepare_read_stage(
         start_page_number=request.start_page_number,
         filter_hash=filter_hash,
         contract_hash=op_hash,
-        scope_digest=request.scope_digest,
+        scope_digest=scope_digest,
         sync_generation=request.sync_generation,
         continuation=request.continuation,
         dedup_memory_cap=request.dedup_memory_cap,
@@ -339,10 +343,12 @@ def process_read_page_stage(
         ctx.has_unknown_presence_fields = True
         ctx.unknown_presence_field_count = len(parsed.unknown_presence_fields)
 
+    # Apply the same in-page resume position to all three representations.
+    start = ctx.tracker.consumed_in_page
     accepted_raw, truncated_by_budget = ctx.tracker.clip_rows_to_budget(list(parsed.raw_rows))
-    take_n = len(accepted_raw)
-    accepted_validated = parsed.validated_rows[:take_n]
-    accepted_unexpected = parsed.unexpected_row_fields[:take_n]
+    stop = start + len(accepted_raw)
+    accepted_validated = parsed.validated_rows[start:stop]
+    accepted_unexpected = parsed.unexpected_row_fields[start:stop]
 
     page_org_outcome = policy.evaluate_response_org_scope(
         op,

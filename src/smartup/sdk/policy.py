@@ -299,7 +299,10 @@ class ExecutionPolicyEngine:
             if fcode is not None:
                 if fid is not None:
                     expected_code = ctx.expected_code_for(fid)
-                    if expected_code is not None and fcode != expected_code:
+                    mapped_fid = ctx.filial_id_for_code(fcode)
+                    if (expected_code is not None and fcode != expected_code) or (
+                        mapped_fid is not None and mapped_fid != fid
+                    ):
                         conflicting += 1
                         self._maybe_record_mismatch(
                             operation.id,
