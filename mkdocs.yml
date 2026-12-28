@@ -25,6 +25,7 @@ nav:
       - Multilingual Benchmark (192 Cases): en/evaluation-benchmark.md
       - Request Contract Ledger: en/request-contract-ledger.md
       - Offline Verification (Phase 3A): en/offline-verification.md
+      - Offline Preflight (Phase 3B): en/phase3b-preflight.md
       - Live Verification & Org Isolation: en/live-verification-architecture.md
       - Org Isolation Incident & Checklist: en/org-isolation-and-suspension.md
       - Architecture: en/architecture.md

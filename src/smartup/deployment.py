@@ -250,21 +250,26 @@ class OfflineDeployment:
                 },
             )
 
+    def _approved_run(self, conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+        """Check the review and grant within the caller's transaction."""
+        run = self._run(conn, run_id)
+        signed = self._store.get(conn, "decision", run_id)
+        claims = signed["claims"]
+        _verify(self._reviewer(claims["reviewer"]), bytes.fromhex(signed["signature"]), claims)
+        if (
+            claims["purpose"] != "phase3a.review.v1"
+            or claims["scope"] != self._scope
+            or claims["run"] != run_id
+            or claims["grant"] != run["grant"]
+            or claims["digest"] != run["digest"]
+            or claims["approved"] is not True
+        ):
+            raise SecurityError("Missing matching offline approval")
+        return run
+
     def _approved_digest(self, run_id: str) -> str:
         with self._store.transaction() as conn:
-            run = self._run(conn, run_id)
-            signed = self._store.get(conn, "decision", run_id)
-            claims = signed["claims"]
-            _verify(self._reviewer(claims["reviewer"]), bytes.fromhex(signed["signature"]), claims)
-            if (
-                claims["purpose"] != "phase3a.review.v1"
-                or claims["scope"] != self._scope
-                or claims["run"] != run_id
-                or claims["grant"] != run["grant"]
-                or claims["digest"] != run["digest"]
-                or claims["approved"] is not True
-            ):
-                raise SecurityError("Missing matching offline approval")
+            run = self._approved_run(conn, run_id)
             return str(run["digest"])
 
     def verify_review(self, run_id: str) -> dict[str, Any]:

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -31,13 +32,56 @@ from smartup.sdk import (
 from smartup.sdk.config import MOCK_BASE_URL
 from smartup.sdk.generated_contracts import OPERATION_CONTRACT_INDEX
 from smartup.sdk.pagination import PaginationCompleteness
+from smartup.verification_store import canonical
 
 # Keep date windows reproducible across machines. Never consult operator configuration.
 _REFERENCE_TIME = datetime(2026, 1, 3, 12, tzinfo=UTC)
 _HASH_FIELDS = ("request_contract_hash", "response_contract_hash", "operation_contract_hash")
 
 
-def _check_read(registry: OperationRegistry, op: OperationSpec) -> dict[str, Any]:
+def _mock_payload(op: OperationSpec) -> tuple[dict[str, Any], dict[str, str]]:
+    return build_bounded_read_payload(
+        op,
+        reference_now=_REFERENCE_TIME,
+        filial_id="101",
+        filial_code="001",
+        probe_inputs={
+            "deal_id": 5001,
+            "deal_ids": [5001],
+            "price_type_codes": ["SYN-01"],
+            "person_code": "SYN-PERSON",
+            "currency_code": "860",
+            "warehouse_code": "SYN-WH",
+            "inventory_kind": "G",
+        },
+    )
+
+
+def _mock_digest(op: OperationSpec, body: dict[str, Any], headers: dict[str, str]) -> str:
+    # Also bind fixture values and request bounds that can change without schema drift.
+    material = [
+        op.id,
+        op.http_method,
+        op.path,
+        OPERATION_CONTRACT_INDEX[op.id]["project_code"],
+        BOUNDED_PROBE_REGISTRY[op.id].mode,
+        body,
+        headers,
+        op.synthetic_response_example,
+    ]
+    return hashlib.sha256(canonical(material)).hexdigest()
+
+
+def mock_probe_digest(op: OperationSpec) -> str:
+    return _mock_digest(op, *_mock_payload(op))
+
+
+def _check_read(
+    registry: OperationRegistry,
+    op: OperationSpec,
+    *,
+    before_dispatch: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     expected = OPERATION_CONTRACT_INDEX[op.id]
     hashes = dict(zip(_HASH_FIELDS, registry.contract_hashes(op.id), strict=True))
     record: dict[str, Any] = {
@@ -63,21 +107,8 @@ def _check_read(registry: OperationRegistry, op: OperationSpec) -> dict[str, Any
         return {**record, "reason": "mock_credentials_required"}
     mock_auth = provider.get_authorization_header(MOCK_BASE_URL)
     try:
-        body, headers = build_bounded_read_payload(
-            op,
-            reference_now=_REFERENCE_TIME,
-            filial_id=config.organization.filial_id,
-            filial_code="001",
-            probe_inputs={
-                "deal_id": 5001,
-                "deal_ids": [5001],
-                "price_type_codes": ["SYN-01"],
-                "person_code": "SYN-PERSON",
-                "currency_code": "860",
-                "warehouse_code": "SYN-WH",
-                "inventory_kind": "G",
-            },
-        )
+        body, headers = _mock_payload(op)
+        digest = _mock_digest(op, body, headers)
 
         def replay(request: httpx.Request) -> httpx.Response:
             # Verify the actual SDK request before returning the unmodified example.
@@ -88,9 +119,11 @@ def _check_read(registry: OperationRegistry, op: OperationSpec) -> dict[str, Any
                 or request.headers.get("project_code") != expected["project_code"]
                 or request.headers.get("filial_id") != config.organization.filial_id
                 or any(request.headers.get(k) != v for k, v in headers.items())
-                or json.loads(request.content) != body
+                or canonical(json.loads(request.content)) != canonical(body)
             ):
                 raise RequestValidationError("Bounded probe request mismatch")
+            if before_dispatch is not None:
+                before_dispatch(digest)
             return httpx.Response(200, json=op.synthetic_response_example)
 
         with SmartUpClient.from_mock(replay, config=config, registry=registry) as client:
@@ -119,6 +152,7 @@ def _check_read(registry: OperationRegistry, op: OperationSpec) -> dict[str, Any
     ):
         return {**record, "reason": "observation_mismatch"}
     record.update(
+        mock_probe_digest=digest,
         pagination=result.pagination.completeness.value,
         org_scope_confidence=meta.org_scope_confidence,
         row_count=meta.row_count,
