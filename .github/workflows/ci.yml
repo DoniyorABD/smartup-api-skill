@@ -45,6 +45,9 @@ jobs:
           uv run python tools/generate_typed_models.py --check
           uv run python skills/smartup-api/scripts/validate_catalog.py skills/smartup-api/assets/catalog.json
 
+      - name: Verify bounded read contracts against synthetic fixtures
+        run: uv run python -m smartup.offline_verification
+
       - name: Validate documentation & SKILL.md
         run: uv run python tools/check_docs.py
 
